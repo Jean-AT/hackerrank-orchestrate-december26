@@ -839,15 +839,18 @@ def inspect_ad(
     """Inspect all media entries associated with an ad catalog row."""
     dataset_root = Path(corpus.dataset).resolve() if corpus is not None and getattr(corpus, "dataset", None) else None
     raw_media = ad.get("media_path")
-    if raw_media:
+    if corpus is not None and hasattr(corpus, "media_files"):
+        paths = corpus.media_files(ad.get("ad_id"))
+        resolution = corpus.media_resolution(ad.get("ad_id")) if hasattr(corpus, "media_resolution") else None
+    elif raw_media:
         paths = split_media_paths(raw_media, dataset_root=dataset_root)
+        resolution = {"method": "catalog_path", "source_ad_ids": [ad.get("ad_id")]}
         if not paths and str(raw_media).strip():
             return _fallback([], ad, "no valid in-scope media paths in the ad catalog", dataset_root=dataset_root)
-    elif corpus is not None and hasattr(corpus, "media_files"):
-        paths = corpus.media_files(ad.get("ad_id"))
     else:
         paths = []
-    return inspect_media_paths(
+        resolution = {"method": "no_unique_sibling_match", "source_ad_ids": []}
+    result = inspect_media_paths(
         paths,
         runtime=runtime,
         cache=cache,
@@ -856,6 +859,11 @@ def inspect_ad(
         segments=segments,
         dataset_root=dataset_root,
     )
+    if resolution is not None:
+        result["media_resolution"] = resolution
+    if not paths and resolution and resolution.get("method") == "no_unique_sibling_match":
+        result["reason"] = "no media path in the ad catalog or unique exact-copy sibling match"
+    return result
 
 
 def media_prompt_version() -> str:

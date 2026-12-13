@@ -305,6 +305,7 @@ class CampaignAPI:
             "on_screen_text": (info.get("on_screen_text") or [])[:8],
             "summary": (info.get("summary") or "")[:600],
             "reason": info.get("reason"),
+            "media_resolution": info.get("media_resolution"),
         }
 
     # -------------------------------------------------------------------- plan

@@ -339,6 +339,117 @@ class EvaluatorTests(unittest.TestCase):
         finally:
             self.ds.secondaries_by_delivery["delivery_02"] = orig_secs
 
+    def test_semantic_status_distinguishes_missing_trace_from_missing_media(self) -> None:
+        req, row = self._clone_sample("case_01")
+
+        no_trace = evaluate_case(req, row, self.ds, case_trace=None)
+        self.assertEqual(no_trace.semantic_status, "UNVERIFIED_MISSING_TRACES")
+        self.assertIn("TRACE_MISSING", " ".join(no_trace.summary_reasons))
+
+        missing_media_trace = {
+            "model_calls": [],
+            "media_inspections": [{
+                "status": "unavailable",
+                "reason": "no media path in the ad catalog",
+            }],
+        }
+        no_media = evaluate_case(req, row, self.ds, case_trace=missing_media_trace)
+        self.assertEqual(no_media.semantic_status, "UNVERIFIED_MISSING_MEDIA")
+        self.assertEqual(no_media.verdict, "UNVERIFIED_SEMANTIC")
+        reasons = " ".join(no_media.summary_reasons).lower()
+        self.assertIn("runtime trace", reasons)
+        self.assertIn("no local media path", reasons)
+        self.assertNotIn("trace_missing", reasons)
+
+    def test_model_call_does_not_turn_unavailable_media_into_verified_inspection(self) -> None:
+        req, row = self._clone_sample("case_01")
+        trace = {
+            "model_calls": [{"provider": "openai", "model": "model-x"}],
+            "media_inspections": [{
+                "status": "unavailable",
+                "reason": "no media path in the ad catalog",
+            }],
+        }
+        ev = evaluate_case(req, row, self.ds, case_trace=trace)
+        self.assertEqual(ev.semantic_status, "UNVERIFIED_MISSING_MEDIA")
+        self.assertNotIn("TRACE_VERIFIED", {c.code for c in ev.checks})
+
+    def test_provider_quota_failure_remains_a_semantic_failure(self) -> None:
+        req, row = self._clone_sample("case_01")
+        trace = {
+            "model_calls": [],
+            "media_inspections": [{
+                "status": "unavailable",
+                "reason": "provider free usage limit exceeded",
+            }],
+        }
+        ev = evaluate_case(req, row, self.ds, case_trace=trace)
+        self.assertEqual(ev.semantic_status, "FAIL")
+        self.assertEqual(ev.verdict, "FAIL")
+        self.assertIn("TRACE_NO_MODEL_CALLS", self._codes(ev))
+
+    def test_sibling_media_resolution_is_independently_validated(self) -> None:
+        normalize = lambda value: " ".join(str(value or "").casefold().split())
+        target = next(
+            ad for ad in self.ds.ads.values()
+            if not str(ad.get("media_path") or "").strip()
+            and any(
+                sibling["ad_id"] != ad["ad_id"]
+                and sibling.get("campaign_id") == ad.get("campaign_id")
+                and normalize(sibling.get("brand")) == normalize(ad.get("brand"))
+                and sibling.get("ad_source") == ad.get("ad_source")
+                and sibling.get("ad_source") != "peer"
+                and normalize(sibling.get("ad_copy")) == normalize(ad.get("ad_copy"))
+                and normalize(sibling.get("cta")) == normalize(ad.get("cta"))
+                and sibling.get("media_path")
+                for sibling in self.ds.ads.values()
+            )
+        )
+        paths: dict[str, set[str]] = {}
+        for sibling_id, sibling in self.ds.ads.items():
+            if (
+                sibling_id != target["ad_id"]
+                and sibling.get("campaign_id") == target.get("campaign_id")
+                and normalize(sibling.get("brand")) == normalize(target.get("brand"))
+                and sibling.get("ad_source") == target.get("ad_source")
+                and sibling.get("ad_source") != "peer"
+                and normalize(sibling.get("ad_copy")) == normalize(target.get("ad_copy"))
+                and normalize(sibling.get("cta")) == normalize(target.get("cta"))
+            ):
+                for raw in str(sibling.get("media_path") or "").splitlines():
+                    path = (self.dataset_dir / raw.strip()).resolve()
+                    try:
+                        rel = path.relative_to(self.dataset_dir).as_posix()
+                    except ValueError:
+                        continue
+                    if raw.strip() and path.is_file():
+                        paths.setdefault(rel, set()).add(sibling_id)
+        self.assertEqual(len(paths), 1)
+        path, sources = next(iter(paths.items()))
+        resolution = {
+            "method": "exact_copy_cta_sibling",
+            "source_ad_ids": sorted(sources),
+            "media_paths": [path],
+        }
+        req, row = self._clone_sample("case_01")
+        trace = {
+            "model_calls": [{"provider": "openai", "model": "model-x"}],
+            "media_inspections": [{
+                "ad_id": target["ad_id"],
+                "status": "inspected",
+                "files": [path],
+                "media_resolution": resolution,
+            }],
+        }
+        ev_valid = evaluate_case(req, row, self.ds, case_trace=trace)
+        self.assertIn("TRACE_MEDIA_RESOLUTION_VERIFIED", {c.code for c in ev_valid.checks})
+        self.assertNotIn("TRACE_MEDIA_RESOLUTION_INVALID", self._codes(ev_valid))
+
+        trace["media_inspections"][0]["media_resolution"] = {**resolution, "source_ad_ids": []}
+        ev_mutated = evaluate_case(req, row, self.ds, case_trace=trace)
+        self.assertEqual(ev_mutated.verdict, "FAIL")
+        self.assertIn("TRACE_MEDIA_RESOLUTION_INVALID", self._codes(ev_mutated))
+
     def test_traces_and_usage_report_handling(self) -> None:
         req, row = self._clone_sample("case_01")
         # Trace with creative recs but NO media_inspections fails TRACE_NO_MEDIA_INSPECTION

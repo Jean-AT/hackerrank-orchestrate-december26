@@ -30,6 +30,7 @@ from campaign_agent.media import (  # noqa: E402
     split_media_paths,
 )
 from campaign_agent.model import JsonCache  # noqa: E402
+from campaign_agent.corpus import Corpus  # noqa: E402
 
 
 class _StubRuntime:
@@ -115,6 +116,39 @@ class MediaInspectionTests(unittest.TestCase):
             paths,
             [(self.tmp / "media/a.jpg").resolve(), (self.tmp / "media/b.png").resolve()],
         )
+
+    def test_blank_catalog_path_resolves_only_unique_exact_copy_sibling_media(self) -> None:
+        corpus = Corpus(ROOT / "dataset")
+        try:
+            blank_ads = [ad for ad in corpus.ads.values() if not str(ad.get("media_path") or "").strip()]
+            target = next(
+                ad for ad in blank_ads
+                if any(
+                    sibling["ad_id"] != ad["ad_id"]
+                    and sibling.get("campaign_id") == ad.get("campaign_id")
+                    and sibling.get("brand") == ad.get("brand")
+                    and sibling.get("ad_source") == ad.get("ad_source")
+                    and sibling.get("ad_source") != "peer"
+                    and " ".join(str(sibling.get("ad_copy") or "").casefold().split())
+                    == " ".join(str(ad.get("ad_copy") or "").casefold().split())
+                    and " ".join(str(sibling.get("cta") or "").casefold().split())
+                    == " ".join(str(ad.get("cta") or "").casefold().split())
+                    and sibling.get("media_path")
+                    for sibling in corpus.ads.values()
+                )
+            )
+            paths = corpus.media_files(target["ad_id"])
+            resolution = corpus.media_resolution(target["ad_id"])
+            self.assertEqual(resolution["method"], "exact_copy_cta_sibling")
+            self.assertTrue(paths)
+            self.assertTrue(all(path.is_file() for path in paths))
+            self.assertEqual(
+                resolution["media_paths"],
+                [path.relative_to(corpus.dataset).as_posix() for path in paths],
+            )
+            self.assertTrue(resolution["source_ad_ids"])
+        finally:
+            corpus.close()
 
     def test_inspect_ad_newline_images_records_source_paths(self) -> None:
         self._make_image("media/slide_01.jpg", (255, 0, 0))

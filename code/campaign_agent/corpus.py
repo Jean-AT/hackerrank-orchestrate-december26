@@ -60,6 +60,7 @@ class Corpus:
             raise FileNotFoundError(f"dataset directory not found: {self.dataset}")
         self._db: dict[str, sqlite3.Connection] = {}
         self._ads: dict[str, dict[str, Any]] | None = None
+        self._media_resolutions: dict[str, dict[str, Any]] = {}
         self._briefs: dict[str, Brief] = {}
         self._jsonl_cache: dict[str, list[dict[str, Any]]] = {}
 
@@ -96,22 +97,81 @@ class Corpus:
         return self.ads.get(ad_id or "")
 
     def media_files(self, ad_id: str | None) -> list[Path]:
-        """Resolve the media cell, which may contain newline-separated files."""
+        """Resolve catalog media, or one unambiguous exact-copy sibling asset."""
         ad = self.ad(ad_id)
-        if not ad or not ad.get("media_path"):
+        if not ad:
+            self._media_resolutions[ad_id or ""] = {"method": "ad_not_found", "source_ad_ids": []}
             return []
-        files: list[Path] = []
-        for raw in str(ad["media_path"]).splitlines():
-            raw = raw.strip()
-            if not raw:
-                continue
-            path = (self.dataset / raw).resolve()
-            try:
-                path.relative_to(self.dataset)
-            except ValueError:
-                continue
-            files.append(path)
-        return files
+
+        def resolve(raw_path: Any, *, require_file: bool) -> list[Path]:
+            files: list[Path] = []
+            for raw in str(raw_path or "").splitlines():
+                raw = raw.strip()
+                if not raw:
+                    continue
+                path = (self.dataset / raw).resolve()
+                try:
+                    path.relative_to(self.dataset)
+                except ValueError:
+                    continue
+                if not require_file or path.is_file():
+                    files.append(path)
+            return files
+
+        if ad.get("media_path"):
+            files = resolve(ad["media_path"], require_file=False)
+            self._media_resolutions[ad_id or ""] = {
+                "method": "catalog_path",
+                "source_ad_ids": [ad_id],
+                "media_paths": [p.relative_to(self.dataset).as_posix() for p in files],
+            }
+            return files
+
+        normalize = lambda value: " ".join(str(value or "").casefold().split())
+        target_copy = normalize(ad.get("ad_copy"))
+        target_cta = normalize(ad.get("cta"))
+        if not target_copy:
+            self._media_resolutions[ad_id or ""] = {
+                "method": "no_unique_sibling_match", "source_ad_ids": [], "media_paths": [],
+            }
+            return []
+
+        matching_siblings = [
+            sibling for sibling_id, sibling in self.ads.items()
+            if sibling_id != ad_id
+            and sibling.get("campaign_id") == ad.get("campaign_id")
+            and normalize(sibling.get("brand")) == normalize(ad.get("brand"))
+            and sibling.get("ad_source") == ad.get("ad_source")
+            and sibling.get("ad_source") != "peer"
+            and normalize(sibling.get("ad_copy")) == target_copy
+            and normalize(sibling.get("cta")) == target_cta
+            and sibling.get("media_path")
+        ]
+        sibling_paths: dict[Path, set[str]] = {}
+        for sibling in matching_siblings:
+            for path in resolve(sibling.get("media_path"), require_file=True):
+                sibling_paths.setdefault(path, set()).add(str(sibling["ad_id"]))
+
+        if len(sibling_paths) == 1:
+            path, source_ids = next(iter(sibling_paths.items()))
+            self._media_resolutions[ad_id or ""] = {
+                "method": "exact_copy_cta_sibling",
+                "source_ad_ids": sorted(source_ids),
+                "media_paths": [path.relative_to(self.dataset).as_posix()],
+                "basis": "same campaign, brand, source, normalized ad copy, and CTA; matching siblings agree on one existing local asset",
+            }
+            return [path]
+
+        self._media_resolutions[ad_id or ""] = {
+            "method": "ambiguous_sibling_media" if sibling_paths else "no_unique_sibling_match",
+            "source_ad_ids": sorted({source for ids in sibling_paths.values() for source in ids}),
+            "media_paths": sorted(p.relative_to(self.dataset).as_posix() for p in sibling_paths),
+        }
+        return []
+
+    def media_resolution(self, ad_id: str | None) -> dict[str, Any]:
+        """Explain whether media came from its own path or an exact sibling match."""
+        return dict(self._media_resolutions.get(ad_id or "", {"method": "unresolved", "source_ad_ids": []}))
 
     def brief(self, campaign_id: str) -> Brief:
         if campaign_id in self._briefs:

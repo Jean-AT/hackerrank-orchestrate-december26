@@ -438,6 +438,14 @@ def evidence_objects(plan: Plan, corpus, media_info: dict[str, dict[str, Any]], 
     for ad_id, media in media_info.items():
         if media.get("status") in ("inspected", "partial"):
             add(ad_id, f"Inspected {len(media.get('files') or [])} media file(s); {media.get('summary', '')[:240]}")
+            resolution = media.get("media_resolution") or {}
+            if resolution.get("method") == "exact_copy_cta_sibling":
+                path_names = ", ".join(resolution.get("media_paths") or [])
+                for source_ad_id in resolution.get("source_ad_ids") or []:
+                    add(
+                        source_ad_id,
+                        f"Media for {ad_id} was resolved to {path_names} because same-campaign sibling ads share its exact copy and CTA; the inspected local file corroborates the creative text.",
+                    )
         elif media.get("status") == "unavailable":
             add(ad_id, f"Visual inspection unavailable: {media.get('reason')}")
     for comparison in comparisons:

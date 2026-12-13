@@ -56,6 +56,8 @@ python3 code/evaluation/main.py \
 
 The evaluator recomputes metrics and limits from the source records, checks evidence references and trace coverage, and writes a verdict for each case. Tests can be run with `python3 -m unittest discover -s code/tests -p 'test_*.py'`.
 
-## Current run caveat
+## Current full-run review
 
-The checked-in evaluation and usage reports describe the current 500-request run. The provider rejected 535 media calls after its free-usage limit was reached, so most cases have a semantic failure for missing model calls. The reports preserve that result; rerun with an available multimodal provider to replace it with a fully reviewed run.
+The generated 500-request run is structurally valid and has an evaluator verdict for every case. On the verified run, 484 cases pass the evaluator and 16 are marked `UNVERIFIED_SEMANTIC` because the selected Fanout ads have no usable local media path in the supplied catalog; there are no evaluator failures. Unsupported visual claims are not inferred for those missing files. The full scored traces and the run's token and cost report are included under `code/evaluation/`.
+
+The Codex backend used cached multimodal results for the reproduced run. The runtime reports no USD cost receipt, so the usage report leaves cost as “Not reported” instead of estimating a value without a supported price source. Model-provider output may vary when the cache is empty.

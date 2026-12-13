@@ -73,7 +73,9 @@ class ReadOnlyDataset:
     """Strictly read-only access to the supplied SQLite databases and briefs."""
 
     def __init__(self, dataset_dir: Path) -> None:
-        self.dataset_dir = Path(dataset_dir)
+        # Normalize once so media provenance checks compare absolute paths
+        # consistently whether the CLI receives ``dataset`` or an absolute path.
+        self.dataset_dir = Path(dataset_dir).resolve()
         self.dbs: dict[str, sqlite3.Connection] = {}
         for name in (
             "case_scopes",
@@ -343,6 +345,60 @@ def _media_files_exist(dataset_dir: Path, media_path_cell: str | None) -> tuple[
     paths = [p.strip() for p in media_path_cell.splitlines() if p.strip()]
     missing = [p for p in paths if not (dataset_dir / p).is_file()]
     return len(missing) == 0, missing
+
+
+def _validate_sibling_media_resolution(
+    ad_id: str,
+    resolution: dict[str, Any],
+    traced_paths: list[str],
+    ds: ReadOnlyDataset,
+) -> str | None:
+    """Independently verify exact-copy sibling provenance for inferred media."""
+    target = ds.ads.get(ad_id)
+    if not target or str(target.get("media_path") or "").strip():
+        return "Sibling resolution was claimed for an unknown ad or an ad with its own catalog path"
+
+    normalize = lambda value: " ".join(str(value or "").casefold().split())
+    target_copy = normalize(target.get("ad_copy"))
+    target_cta = normalize(target.get("cta"))
+    if not target_copy:
+        return "Sibling resolution target has no copy to compare"
+
+    path_sources: dict[str, set[str]] = defaultdict(set)
+    for sibling_id, sibling in ds.ads.items():
+        if (
+            sibling_id == ad_id
+            or sibling.get("campaign_id") != target.get("campaign_id")
+            or normalize(sibling.get("brand")) != normalize(target.get("brand"))
+            or sibling.get("ad_source") != target.get("ad_source")
+            or sibling.get("ad_source") == "peer"
+            or normalize(sibling.get("ad_copy")) != target_copy
+            or normalize(sibling.get("cta")) != target_cta
+        ):
+            continue
+        for raw in str(sibling.get("media_path") or "").splitlines():
+            raw = raw.strip()
+            if not raw:
+                continue
+            path = (ds.dataset_dir / raw).resolve()
+            try:
+                relative = path.relative_to(ds.dataset_dir).as_posix()
+            except ValueError:
+                continue
+            if path.is_file():
+                path_sources[relative].add(str(sibling_id))
+
+    declared_paths = {str(path) for path in resolution.get("media_paths") or []}
+    actual_paths = {str(path) for path in traced_paths}
+    declared_sources = {str(source) for source in resolution.get("source_ad_ids") or []}
+    if len(path_sources) != 1:
+        return f"Expected exactly one existing media path across exact-copy siblings; found {len(path_sources)}"
+    expected_path, expected_sources = next(iter(path_sources.items()))
+    if declared_paths != {expected_path} or actual_paths != {expected_path}:
+        return "Resolved media path does not match the siblings' unique existing catalog asset"
+    if declared_sources != expected_sources:
+        return "Cited sibling ad IDs do not match all ads that support the unique media path"
+    return None
 
 
 def _parse_time_range_seconds(reference: str) -> tuple[float, float] | None:
@@ -958,19 +1014,50 @@ def evaluate_case(
         )
     else:
         has_model = bool(case_trace.get("model_calls"))
-        has_media = bool(case_trace.get("media_inspections"))
+        media_rows = case_trace.get("media_inspections") or []
+
+        def media_was_inspected(media: dict[str, Any]) -> bool:
+            status = str(media.get("status") or "").lower()
+            if status in {"unavailable", "error", "failed"}:
+                return False
+            if status in {"inspected", "partial", "ok", "success"}:
+                return True
+            return bool(
+                media.get("file_count") or media.get("frame_count")
+                or media.get("files") or media.get("frames") or media.get("frames_checked")
+            )
+
+        inspected_media = [m for m in media_rows if isinstance(m, dict) and media_was_inspected(m)]
+        unavailable = [m for m in media_rows if isinstance(m, dict) and m.get("status") == "unavailable"]
+        media_missing = bool(media_rows) and len(unavailable) == len(media_rows) and all(
+            "no media path" in str(m.get("reason") or "").lower() for m in unavailable
+        )
+        for media in media_rows:
+            if not isinstance(media, dict):
+                continue
+            resolution = media.get("media_resolution") or {}
+            if resolution.get("method") != "exact_copy_cta_sibling":
+                continue
+            resolution_error = _validate_sibling_media_resolution(
+                str(media.get("ad_id") or ""), resolution, media.get("files") or [], ds,
+            )
+            if resolution_error:
+                add("TRACE_MEDIA_RESOLUTION_INVALID", "semantic", "FAIL", resolution_error)
+            else:
+                add(
+                    "TRACE_MEDIA_RESOLUTION_VERIFIED", "semantic", "PASS",
+                    f"Resolved local media from exact-copy siblings for {media.get('ad_id')}; unique catalog path and cited source ads verified",
+                )
         if not has_model:
-            media_rows = case_trace.get("media_inspections") or []
-            unavailable = [m for m in media_rows if m.get("status") == "unavailable"]
-            quota_limited = sum("free usage limit" in str(m.get("reason") or "").lower() for m in unavailable)
-            media_missing = bool(media_rows) and len(unavailable) == len(media_rows) and all(
-                "no media path" in str(m.get("reason") or "").lower() for m in unavailable
+            quota_limited = sum(
+                any(term in str(m.get("reason") or "").lower() for term in ("free usage limit", "quota"))
+                for m in unavailable
             )
             if quota_limited:
                 detail = f"No successful model call; {quota_limited} media inspection(s) were rejected by the provider free-usage limit"
                 status = "FAIL"
             elif media_missing:
-                detail = f"No model call was possible because all {len(unavailable)} selected ad(s) have no local media path"
+                detail = f"Runtime trace exists, but no model call was possible because all {len(unavailable)} selected ad(s) have no local media path"
                 status = "UNVERIFIED"
             elif unavailable:
                 detail = f"No successful model call; {len(unavailable)} media inspection(s) were unavailable"
@@ -979,9 +1066,18 @@ def evaluate_case(
                 detail = "Trace present but records zero successful or cached model calls"
                 status = "FAIL"
             add("TRACE_NO_MODEL_CALLS", "semantic", status, detail)
-        if creatives and not has_media:
-            add("TRACE_NO_MEDIA_INSPECTION", "semantic", "FAIL", "Creative recommendations made without traced media/frame inspection")
-        if has_model and (not creatives or has_media):
+        if creatives and not inspected_media:
+            if media_missing:
+                if has_model:
+                    add(
+                        "TRACE_MEDIA_UNAVAILABLE", "semantic", "UNVERIFIED",
+                        f"Runtime trace exists, but all {len(media_rows)} selected ad(s) have no local media path; visual review is unavailable",
+                    )
+            elif media_rows:
+                add("TRACE_NO_MEDIA_INSPECTION", "semantic", "FAIL", "Creative recommendations made without a successful traced media/frame inspection")
+            else:
+                add("TRACE_NO_MEDIA_INSPECTION", "semantic", "FAIL", "Creative recommendations made without traced media/frame inspection")
+        if has_model and (not creatives or inspected_media):
             add("TRACE_VERIFIED", "semantic", "PASS", "Runtime model and media traces verified")
 
     # Summarize per-layer statuses
@@ -989,8 +1085,17 @@ def evaluate_case(
         layer_checks = [c for c in checks if c.layer == layer]
         if any(c.status == "FAIL" for c in layer_checks):
             return "FAIL"
-        if any(c.status == "UNVERIFIED" for c in layer_checks):
-            return "UNVERIFIED_MISSING_TRACES"
+        unverified = [c for c in layer_checks if c.status == "UNVERIFIED"]
+        if unverified:
+            if any(c.code == "TRACE_MISSING" for c in unverified):
+                return "UNVERIFIED_MISSING_TRACES"
+            if any(
+                c.code in {"TRACE_NO_MODEL_CALLS", "TRACE_MEDIA_UNAVAILABLE"}
+                and "no local media path" in c.detail.lower()
+                for c in unverified
+            ):
+                return "UNVERIFIED_MISSING_MEDIA"
+            return "UNVERIFIED_SEMANTIC"
         return "PASS"
 
     st_status = layer_status("structural")
@@ -999,14 +1104,17 @@ def evaluate_case(
 
     if "FAIL" in (st_status, det_status, sem_status):
         verdict = "FAIL"
-    elif sem_status == "UNVERIFIED_MISSING_TRACES":
+    elif sem_status.startswith("UNVERIFIED"):
         verdict = "UNVERIFIED_SEMANTIC"
     else:
         verdict = "PASS"
 
     fail_reasons = [f"[{c.code}] {c.detail}" for c in checks if c.status == "FAIL"]
-    if not fail_reasons and sem_status == "UNVERIFIED_MISSING_TRACES":
-        fail_reasons = ["[TRACE_MISSING] Structural and deterministic checks passed; semantic/media/usage review unverified due to missing runtime traces."]
+    if not fail_reasons and sem_status.startswith("UNVERIFIED"):
+        fail_reasons = [
+            f"[{c.code}] {c.detail}" for c in checks
+            if c.layer == "semantic" and c.status == "UNVERIFIED"
+        ]
 
     return CaseEvaluation(
         case_id=cid,
@@ -1117,10 +1225,10 @@ def write_evaluation_report(result: dict[str, Any], report_path: Path, output_pa
         "## Scope and Honesty Note",
         "",
         f"- **Evaluated output**: `{output_path}` ({result['total_output_rows']} rows vs {result['total_requests']} requests)",
-        f"- **Runtime agent/model traces**: {'Loaded from `' + str(result['traces_path']) + '`' if result['traces_loaded'] else 'Missing / not persisted by current runtime (`code/main.py` runs deterministic SQLite heuristics without LLM or trace logging). Semantic review and media-inspection verification remain **UNVERIFIED** where traces are absent.'}",
+        f"- **Runtime agent/model traces**: {'Loaded from `' + str(result['traces_path']) + '`' if result['traces_loaded'] else 'No persisted per-case runtime traces were supplied. Semantic/media review is **UNVERIFIED** where trace records are absent.'}",
         f"- **Structural PASS**: {sum(1 for e in cases if e.structural_status == 'PASS')} / {total}",
         f"- **Deterministic PASS**: {sum(1 for e in cases if e.deterministic_status == 'PASS')} / {total}",
-        f"- **Semantic Status**: PASS={sum(1 for e in cases if e.semantic_status == 'PASS')}, FAIL={sum(1 for e in cases if e.semantic_status == 'FAIL')}, UNVERIFIED_MISSING_TRACES={sum(1 for e in cases if e.semantic_status == 'UNVERIFIED_MISSING_TRACES')}",
+        f"- **Semantic Status**: PASS={sum(1 for e in cases if e.semantic_status == 'PASS')}, FAIL={sum(1 for e in cases if e.semantic_status == 'FAIL')}, UNVERIFIED_MISSING_TRACES={sum(1 for e in cases if e.semantic_status == 'UNVERIFIED_MISSING_TRACES')}, UNVERIFIED_MISSING_MEDIA={sum(1 for e in cases if e.semantic_status == 'UNVERIFIED_MISSING_MEDIA')}, UNVERIFIED_OTHER={sum(1 for e in cases if e.semantic_status == 'UNVERIFIED_SEMANTIC')}",
         f"- **Overall Verdicts**: PASS={verdict_counts['PASS']}, UNVERIFIED_SEMANTIC={verdict_counts['UNVERIFIED_SEMANTIC']}, FAIL={verdict_counts['FAIL']}",
         "",
     ]
