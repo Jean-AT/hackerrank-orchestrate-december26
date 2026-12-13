@@ -963,13 +963,22 @@ def evaluate_case(
             media_rows = case_trace.get("media_inspections") or []
             unavailable = [m for m in media_rows if m.get("status") == "unavailable"]
             quota_limited = sum("free usage limit" in str(m.get("reason") or "").lower() for m in unavailable)
+            media_missing = bool(media_rows) and len(unavailable) == len(media_rows) and all(
+                "no media path" in str(m.get("reason") or "").lower() for m in unavailable
+            )
             if quota_limited:
                 detail = f"No successful model call; {quota_limited} media inspection(s) were rejected by the provider free-usage limit"
+                status = "FAIL"
+            elif media_missing:
+                detail = f"No model call was possible because all {len(unavailable)} selected ad(s) have no local media path"
+                status = "UNVERIFIED"
             elif unavailable:
                 detail = f"No successful model call; {len(unavailable)} media inspection(s) were unavailable"
+                status = "FAIL"
             else:
                 detail = "Trace present but records zero successful or cached model calls"
-            add("TRACE_NO_MODEL_CALLS", "semantic", "FAIL", detail)
+                status = "FAIL"
+            add("TRACE_NO_MODEL_CALLS", "semantic", status, detail)
         if creatives and not has_media:
             add("TRACE_NO_MEDIA_INSPECTION", "semantic", "FAIL", "Creative recommendations made without traced media/frame inspection")
         if has_model and (not creatives or has_media):
@@ -1177,23 +1186,43 @@ def write_usage_report(result: dict[str, Any], usage_path: Path, traces_path: Pa
         ]
     else:
         by_model: dict[tuple[str, str], dict[str, float]] = defaultdict(
-            lambda: {"calls": 0, "in_tok": 0, "out_tok": 0, "cost": 0.0}
+            lambda: {
+                "calls": 0, "in_tok": 0, "out_tok": 0, "reasoning_tok": 0,
+                "cache_read_tok": 0, "cost": 0.0, "cost_unknown": 0,
+            }
         )
         cached_calls = 0
+        seen_inference_keys: set[str] = set()
         for tr in traces.values():
             for mc in tr.get("model_calls", []):
-                cached_calls += int(bool(mc.get("cached")))
+                is_cached = bool(mc.get("cached"))
+                cached_calls += int(is_cached)
+                cache_key = mc.get("cache_key")
+                if is_cached:
+                    if not cache_key or str(cache_key) in seen_inference_keys:
+                        continue
+                    seen_inference_keys.add(str(cache_key))
+                elif cache_key:
+                    seen_inference_keys.add(str(cache_key))
                 key = (str(mc.get("provider", "unknown")), str(mc.get("model", "unknown")))
                 by_model[key]["calls"] += 1
                 by_model[key]["in_tok"] += int(mc.get("input_tokens", 0))
                 by_model[key]["out_tok"] += int(mc.get("output_tokens", 0))
-                by_model[key]["cost"] += float(mc.get("cost_usd", 0.0))
+                by_model[key]["reasoning_tok"] += int(mc.get("reasoning_tokens", 0))
+                by_model[key]["cache_read_tok"] += int(mc.get("cache_read_tokens", 0))
+                if mc.get("cost_usd") is None:
+                    by_model[key]["cost_unknown"] += 1
+                else:
+                    by_model[key]["cost"] += float(mc["cost_usd"])
 
         tot_calls = sum(int(v["calls"]) for v in by_model.values())
         tot_in = sum(int(v["in_tok"]) for v in by_model.values())
         tot_out = sum(int(v["out_tok"]) for v in by_model.values())
-        tot_tok = tot_in + tot_out
-        tot_cost = sum(v["cost"] for v in by_model.values())
+        tot_reasoning = sum(int(v["reasoning_tok"]) for v in by_model.values())
+        tot_cache_read = sum(int(v["cache_read_tok"]) for v in by_model.values())
+        tot_tok = tot_in + tot_out + tot_reasoning
+        cost_unknown = sum(int(v["cost_unknown"]) for v in by_model.values())
+        tot_cost = None if cost_unknown else sum(v["cost"] for v in by_model.values())
         media_rows = [m for tr in traces.values() for m in tr.get("media_inspections", [])]
         unavailable_media = [m for m in media_rows if m.get("status") == "unavailable"]
         quota_failures = sum(
@@ -1211,23 +1240,28 @@ def write_usage_report(result: dict[str, Any], usage_path: Path, traces_path: Pa
             f"- **Requests in run**: {total_reqs}",
             f"- **Traced cases loaded**: {len(traces)}",
             "",
-            "| Provider | Model | Model Calls | Input Tokens | Output Tokens | Total Tokens | Avg Tokens / Request | Estimated Cost (USD) | Avg Cost / Request (USD) |",
-            "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+            "| Provider | Model | Model Calls | Input Tokens | Output Tokens | Reasoning Tokens | Cache Read Tokens | Total Tokens | Avg Tokens / Request | Estimated Cost (USD) | Avg Cost / Request (USD) |",
+            "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
         ]
         for (prov, mod), s in sorted(by_model.items()):
-            mtok = int(s["in_tok"] + s["out_tok"])
+            mtok = int(s["in_tok"] + s["out_tok"] + s["reasoning_tok"])
+            cost_text = "Not reported" if s["cost_unknown"] else f"${s['cost']:.4f}"
+            avg_cost_text = "Not reported" if s["cost_unknown"] else f"${s['cost'] / total_reqs:.6f}"
             lines.append(
-                f"| {prov} | {mod} | {int(s['calls'])} | {int(s['in_tok'])} | {int(s['out_tok'])} | {mtok} | {mtok / total_reqs:.2f} | ${s['cost']:.4f} | ${s['cost'] / total_reqs:.6f} |"
+                f"| {prov} | {mod} | {int(s['calls'])} | {int(s['in_tok'])} | {int(s['out_tok'])} | {int(s['reasoning_tok'])} | {int(s['cache_read_tok'])} | {mtok} | {mtok / total_reqs:.2f} | {cost_text} | {avg_cost_text} |"
             )
+        total_cost_text = "Not reported" if tot_cost is None else f"${tot_cost:.4f}"
+        avg_total_cost_text = "Not reported" if tot_cost is None else f"${tot_cost / total_reqs:.6f}"
         lines.append(
-            f"| **Total** | **All Models** | **{tot_calls}** | **{tot_in}** | **{tot_out}** | **{tot_tok}** | **{tot_tok / total_reqs:.2f}** | **${tot_cost:.4f}** | **${tot_cost / total_reqs:.6f}** |"
+            f"| **Total** | **All Models** | **{tot_calls}** | **{tot_in}** | **{tot_out}** | **{tot_reasoning}** | **{tot_cache_read}** | **{tot_tok}** | **{tot_tok / total_reqs:.2f}** | **{total_cost_text}** | **{avg_total_cost_text}** |"
         )
         lines.extend(
             [
                 "",
                 "### Run Notes",
                 "",
-                f"- Cached responses reused: **{cached_calls}**; these add no new input/output tokens or cost.",
+                f"- Cached response references: **{cached_calls}**. Token receipts from a cached inference are counted once per cache key; repeated references add no extra tokens.",
+                f"- Calls with no cost receipt: **{cost_unknown}**. The Codex CLI does not report per-call USD cost; no zero-cost claim is made.",
                 f"- Provider free-usage-limit rejections: **{quota_failures}** media calls. The provider returned no token or cost receipt for these attempts; they are excluded from token totals.",
                 f"- Ads without a local media path: **{missing_media}**.",
             ]

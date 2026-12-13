@@ -40,7 +40,7 @@ def _timestamp(ms: int | None) -> str:
     if ms is None:
         return "00:00"
     total = ms / 1000.0
-    return f"{int(total // 60):02d}:{int(total % 60):02d}"
+    return f"{int(total // 60):02d}:{total % 60:05.2f}"
 
 
 def _secondary_status(candidate: Candidate) -> str:

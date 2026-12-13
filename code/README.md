@@ -10,7 +10,7 @@ Use Python 3.10 or newer. From the repository root:
 python3 -m pip install -r code/requirements.txt
 ```
 
-Install and configure the OpenCode CLI separately. Set `CAMPAIGN_MODEL` to a multimodal model available to that CLI. `opencode/nemotron-3.5-super-vl-free` is the default, but free-provider quotas can block calls. The agent records cached results, provider failures, and token/cost receipts; it marks visual inspection unavailable when the model cannot inspect a file.
+OpenCode is the default multimodal backend. Set `CAMPAIGN_MODEL` to a model available to the selected CLI. For Codex CLI, set `CAMPAIGN_MODEL_BACKEND=codex`; its default model is `gpt-6-astra`. Override it with `CAMPAIGN_MODEL` if needed. Authenticate the chosen CLI on the machine before running. The Codex backend uses an ephemeral, read-only session and only receives the prompt and attached media files. OpenCode's free provider can reject calls when its quota is exhausted. The agent records cached results, provider failures, and token/cost receipts; it marks visual inspection unavailable when the model cannot inspect a file.
 
 Video frame extraction uses a system `ffmpeg` when available, or the `imageio-ffmpeg` package installed above. Audio is not transcribed.
 
@@ -29,6 +29,18 @@ python3 code/main.py \
 ```
 
 The command writes its CSV, per-case JSONL traces, and usage summary. For an uninterrupted retry, use `--resume`; do not use it with a CSV produced by another planner. A model call may vary by provider/model version. The JSON cache reduces repeated calls for the same prompt and media bytes.
+
+To use Codex CLI instead of OpenCode:
+
+```bash
+CAMPAIGN_MODEL_BACKEND=codex python3 code/main.py \
+  --dataset dataset \
+  --requests dataset/marketing_requests.csv \
+  --output output.csv \
+  --traces code/evaluation/traces.jsonl \
+  --usage .campaign_runtime/usage_summary.json \
+  --runtime-dir .campaign_runtime
+```
 
 Run the independent evaluator after generation:
 

@@ -36,7 +36,7 @@ from typing import Any, Iterable
 from campaign_agent import media as media_module
 from campaign_agent import report
 from campaign_agent.corpus import Corpus
-from campaign_agent.model import DEFAULT_MODEL, JsonCache, ModelRuntime, UsageLedger
+from campaign_agent.model import JsonCache, ModelRuntime, UsageLedger
 from campaign_agent.models import Plan, Request
 from campaign_agent.planner import best_per_scope_ad, plan_request
 
@@ -150,6 +150,31 @@ class CampaignAPI:
         self._started_at = _utc_now()
         self._cases = 0
         self._media_cache: dict[str, dict[str, Any]] = {}
+        self._memory_cache_calls: list[dict[str, Any]] = []
+
+    def _memory_cache_call(self, ad_id: str, media: dict[str, Any]) -> dict[str, Any] | None:
+        if media.get("status") != "inspected" or not media.get("model"):
+            return None
+        model = str(media.get("model") or self.model)
+        provider = media.get("provider") or (
+            "openai" if self.runtime.backend == "codex"
+            else (model.split("/", 1)[0] if "/" in model else "unknown")
+        )
+        return {
+            "provider": provider,
+            "model": model,
+            "namespace": "media",
+            "status": "ok",
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "reasoning_tokens": 0,
+            "cache_read_tokens": 0,
+            "cache_write_tokens": 0,
+            "cost_usd": 0.0,
+            "cached": True,
+            "cache_source": "in_process_media_cache",
+            "ad_id": ad_id,
+        }
 
     # ------------------------------------------------------------------ ledger
     def _ledger_size(self) -> int:
@@ -184,6 +209,7 @@ class CampaignAPI:
         return {
             "provider": provider,
             "model": model,
+            "cache_key": record.get("cache_key") or record.get("key"),
             "namespace": record.get("namespace"),
             "status": record.get("status", "ok"),
             "input_tokens": int(record.get("input_tokens") or 0),
@@ -191,7 +217,7 @@ class CampaignAPI:
             "reasoning_tokens": int(record.get("reasoning_tokens") or 0),
             "cache_read_tokens": int(record.get("cache_read_tokens") or 0),
             "cache_write_tokens": int(record.get("cache_write_tokens") or 0),
-            "cost_usd": float(record.get("cost_usd") or 0),
+            "cost_usd": float(record["cost_usd"]) if record.get("cost_usd") is not None else None,
             "cached": record.get("kind") == "cache_hit",
         }
 
@@ -247,6 +273,10 @@ class CampaignAPI:
                     segments=segments,
                 )
                 self._media_cache[ad_id] = cached
+            else:
+                cache_call = self._memory_cache_call(ad_id, cached)
+                if cache_call is not None:
+                    self._memory_cache_calls.append(cache_call)
             result[ad_id] = cached
         return result
 
@@ -293,10 +323,11 @@ class CampaignAPI:
                 raise KeyError(f"unknown case: {case_id}")
         request = Request.from_mapping(request_row)
         started = _utc_now()
+        self._memory_cache_calls = []
         plan = plan_request(self.corpus, request)
         media_info = self.inspect_case_media(plan)
         row = report.output_row(plan, self.corpus, media_info)
-        calls = self._trace_calls(self._new_ledger_records())
+        calls = self._trace_calls(self._new_ledger_records()) + self._memory_cache_calls
         trace = {
             "case_id": request.case_id,
             "campaign_id": request.campaign_id,
@@ -306,9 +337,11 @@ class CampaignAPI:
             "started_at": started,
             "finished_at": _utc_now(),
             "runtime": {
-                "tool": "opencode",
+                "tool": self.runtime.backend,
                 "model": self.model,
-                "provider": self.model.split("/", 1)[0] if "/" in self.model else None,
+                "provider": "openai" if self.runtime.backend == "codex" else (
+                    self.model.split("/", 1)[0] if "/" in self.model else None
+                ),
                 "media_enabled": self.media_enabled,
             },
             "model_calls": calls,
@@ -456,6 +489,8 @@ class CampaignAPI:
     ) -> dict[str, Any]:
         models: dict[str, dict[str, Any]] = {}
         cache_hits = 0
+        seen_inference_keys: set[str] = set()
+        cost_unknown_calls = 0
         for trace in traces:
             for call in trace.get("model_calls") or []:
                 key = str(call.get("model") or "unknown")
@@ -472,19 +507,34 @@ class CampaignAPI:
                         "cache_read_tokens": 0,
                         "cache_write_tokens": 0,
                         "cost_usd": 0.0,
+                        "cost_unknown_calls": 0,
                     },
                 )
-                bucket["calls"] += 1
                 if call.get("cached"):
                     bucket["cached_calls"] += 1
                     cache_hits += 1
-                    continue
+                    cache_key = call.get("cache_key")
+                    if not cache_key or str(cache_key) in seen_inference_keys:
+                        continue
+                    seen_inference_keys.add(str(cache_key))
+                else:
+                    bucket["calls"] += 1
+                    cache_key = call.get("cache_key")
+                    if cache_key:
+                        seen_inference_keys.add(str(cache_key))
                 bucket["input_tokens"] += int(call.get("input_tokens") or 0)
                 bucket["output_tokens"] += int(call.get("output_tokens") or 0)
                 bucket["reasoning_tokens"] += int(call.get("reasoning_tokens") or 0)
                 bucket["cache_read_tokens"] += int(call.get("cache_read_tokens") or 0)
                 bucket["cache_write_tokens"] += int(call.get("cache_write_tokens") or 0)
-                bucket["cost_usd"] = round(bucket["cost_usd"] + float(call.get("cost_usd") or 0), 8)
+                if call.get("cost_usd") is None:
+                    cost_unknown_calls += 1
+                    bucket["cost_unknown_calls"] += 1
+                else:
+                    bucket["cost_usd"] = round(bucket["cost_usd"] + float(call["cost_usd"]), 8)
+        for bucket in models.values():
+            if bucket["cost_unknown_calls"]:
+                bucket["cost_usd"] = None
         totals = {
             "calls": sum(b["calls"] for b in models.values()),
             "cached_calls": cache_hits,
@@ -493,7 +543,8 @@ class CampaignAPI:
             "reasoning_tokens": sum(b["reasoning_tokens"] for b in models.values()),
             "cache_read_tokens": sum(b["cache_read_tokens"] for b in models.values()),
             "cache_write_tokens": sum(b["cache_write_tokens"] for b in models.values()),
-            "cost_usd": round(sum(b["cost_usd"] for b in models.values()), 8),
+            "cost_usd": None if cost_unknown_calls else round(sum(b["cost_usd"] for b in models.values()), 8),
+            "cost_unknown_calls": cost_unknown_calls,
         }
         totals["total_tokens"] = totals["input_tokens"] + totals["output_tokens"] + totals["reasoning_tokens"]
         payload = {
@@ -505,7 +556,10 @@ class CampaignAPI:
             "models": list(models.values()),
             "totals": totals,
             "avg_tokens_per_request": round(totals["total_tokens"] / request_count, 2) if request_count else 0.0,
-            "avg_cost_per_request_usd": round(totals["cost_usd"] / request_count, 8) if request_count else 0.0,
+            "avg_cost_per_request_usd": (
+                round(totals["cost_usd"] / request_count, 8)
+                if request_count and totals["cost_usd"] is not None else None
+            ),
         }
         tmp = path.with_suffix(path.suffix + ".tmp")
         tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n")
@@ -524,7 +578,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--traces", default=str(DEFAULT_TRACES), help="per-case JSONL trace path")
     parser.add_argument("--usage", default=str(DEFAULT_USAGE), help="run usage summary JSON path")
     parser.add_argument("--runtime-dir", default=str(DEFAULT_RUNTIME), help="cache and ledger directory")
-    parser.add_argument("--model", default=os.environ.get("CAMPAIGN_MODEL", DEFAULT_MODEL), help="OpenCode multimodal model")
+    parser.add_argument("--model", default=os.environ.get("CAMPAIGN_MODEL"), help="model name for the selected backend")
     parser.add_argument("--timeout", type=int, default=240, help="per media model call timeout in seconds")
     parser.add_argument("--limit", type=int, default=None, help="only the first N requests (development)")
     parser.add_argument("--case", action="append", default=None, help="only the named case (repeatable)")
